@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google AI Studio MCP Bridge (Vivaldi Pro)
 // @namespace    local.aistudio-mcp-nico
-// @version      5.2.0
+// @version      5.2.1
 // @description  Multi-endpoint HTTP MCP bridge for Google AI Studio: resilient parallel calls, self-updating tool list, tool & chat image rendering, compact cards, transcript export, and quick panel.
 // @match        https://aistudio.google.com/*
 // @noframes
@@ -21,7 +21,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '5.2.0';
+  const VERSION = '5.2.1';
   const CFG_KEY = 'mcp-cfg-v3';
   const LOG_KEY = 'mcp-log-v4';
   const PREFS_KEY = 'mcp-prefs-v5';
@@ -75,6 +75,22 @@
   const errTxt = e => (e instanceof Error ? e.message : String(e));
   const nextFrame = () => new Promise(r => requestAnimationFrame(r));
   const shortHost = u => { try { return new URL(u).hostname.replace(/\.vercel\.app$/, ''); } catch { return 'mcp'; } };
+  const toolPrefix = u => {
+    const base = shortHost(u).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    return /^[A-Za-z_]/.test(base) ? base : `mcp_${base || 'ep'}`;
+  };
+  function prefixedToolName(ep, rawName, used) {
+    const pref = toolPrefix(ep);
+    const maxPref = Math.max(1, 63 - rawName.length);
+    let base = `${pref.slice(0, maxPref)}_${rawName}`.slice(0, 64);
+    if (!FN_NAME.test(base)) base = `mcp_${rawName}`.slice(0, 64);
+    let name = base;
+    for (let n = 2; used.has(name); n++) {
+      const suf = `_${n}`;
+      name = `${base.slice(0, 64 - suf.length)}${suf}`;
+    }
+    return name;
+  }
   const isUserTurn = turn => Boolean(turn.querySelector('.user-prompt-container, [data-turn-role="User"]'));
 
   const defaultPrefs = () => ({ autoCollapse: true, renderChatImages: true, autoSysPrompt: false, pageBridge: true });
@@ -456,10 +472,11 @@
   function isReadOnlyTool(tool, args) {
     if (tool.readOnly === true) return true;
     if (tool.readOnly === false) return false;
-    if (tool.name === 'registro') return !(isObj(args) && typeof args.leggi === 'string' && args.leggi.trim());
-    if (tool.name === 'gemini_subagent') return isObj(args) && (args.stato === true || typeof args.risultato === 'string');
-    if (READONLY_TOOL.test(tool.name)) return true;
-    if (MUTATING_TOOL.test(tool.name)) return false;
+    const n = tool.remoteName || tool.name;
+    if (n === 'registro') return !(isObj(args) && typeof args.leggi === 'string' && args.leggi.trim());
+    if (n === 'gemini_subagent') return isObj(args) && (args.stato === true || typeof args.risultato === 'string');
+    if (READONLY_TOOL.test(n)) return true;
+    if (MUTATING_TOOL.test(n)) return false;
     return false;
   }
 
@@ -685,7 +702,7 @@
 
   function listedFunctions(state) {
     if (!state.enabled) return [];
-    return state.tools.filter(t => t.mode !== 'Delist').map(({ mode, parameters, endpoint, readOnly, ...decl }) => ({
+    return state.tools.filter(t => t.mode !== 'Delist').map(({ mode, parameters, endpoint, readOnly, remoteName, ...decl }) => ({
       ...decl,
       parameters: studioParams(parameters) ?? {
         type: 'object',
@@ -715,43 +732,83 @@
     const prev = { ...(state.toolModes || {}) };
     for (const t of state.tools || []) if (t.name && t.mode) prev[t.name] = t.mode;
 
-    const decls = [], seen = new Set(), offline = [];
+    const collected = [], offline = [];
     const results = await Promise.allSettled(endpoints.map(async ep => ({
       ep, tools: await runMcpSession(configFor(ep), listTools, 25_000, true),
     })));
     for (let i = 0; i < endpoints.length; i++) {
       const ep = endpoints[i];
       const r = results[i];
+      const epSeen = new Set();
       if (r.status === 'rejected') {
         offline.push(ep);
         // Server momentaneamente irraggiungibile: tengo i suoi strumenti già noti, così l'elenco non cambia per un problema di rete.
-        const cached = (state.tools || []).filter(t => t.endpoint === ep && typeof t.name === 'string' && !seen.has(t.name));
+        const cached = (state.tools || []).filter(t => t.endpoint === ep && typeof t.name === 'string');
+        let kept = 0;
         for (const t of cached) {
-          seen.add(t.name);
-          const mode = prev[t.name] ?? t.mode ?? 'Allow';
-          prev[t.name] = mode;
-          decls.push({ ...clone(t), mode });
+          const rawName = (typeof t.remoteName === 'string' && FN_NAME.test(t.remoteName)) ? t.remoteName : t.name;
+          if (!FN_NAME.test(rawName) || epSeen.has(rawName)) continue;
+          epSeen.add(rawName);
+          collected.push({ ep, rawName, cached: t });
+          kept++;
         }
-        log('WARN', `discover offline ${shortHost(ep)}: ${errTxt(r.reason)} (tengo ${cached.length} strumenti già noti)`, true);
+        log('WARN', `discover offline ${shortHost(ep)}: ${errTxt(r.reason)} (tengo ${kept} strumenti già noti)`, true);
         continue;
       }
       log('DISC', `${shortHost(ep)} -> ${r.value.tools.length} tools`);
       for (const t of r.value.tools) {
-        if (typeof t?.name !== 'string' || !FN_NAME.test(t.name) || !isObj(t.inputSchema) || seen.has(t.name)) continue;
-        seen.add(t.name);
-        const mode = prev[t.name] ?? 'Allow';
-        prev[t.name] = mode;
+        if (typeof t?.name !== 'string' || !FN_NAME.test(t.name) || !isObj(t.inputSchema) || epSeen.has(t.name)) continue;
+        epSeen.add(t.name);
+        collected.push({ ep, rawName: t.name, raw: t });
+      }
+    }
+
+    const rawCounts = new Map();
+    for (const item of collected) rawCounts.set(item.rawName, (rawCounts.get(item.rawName) || 0) + 1);
+
+    // Prima riserva i nomi univoci (senza collisione) così nessun prefisso può scontrarsi con un nome base esistente.
+    const used = new Set();
+    for (const item of collected) {
+      if (rawCounts.get(item.rawName) === 1) used.add(item.rawName);
+    }
+
+    const decls = [];
+    const renamed = new Map();
+    for (const item of collected) {
+      const collides = rawCounts.get(item.rawName) > 1;
+      const name = collides ? prefixedToolName(item.ep, item.rawName, used) : item.rawName;
+      used.add(name);
+      if (collides) {
+        if (!renamed.has(item.rawName)) renamed.set(item.rawName, []);
+        renamed.get(item.rawName).push(name);
+      }
+      if (item.cached) {
+        const mode = prev[name] ?? item.cached.mode ?? 'Allow';
+        prev[name] = mode;
+        const nextTool = { ...clone(item.cached), name, mode };
+        if (name !== item.rawName) nextTool.remoteName = item.rawName;
+        else delete nextTool.remoteName;
+        decls.push(nextTool);
+      } else {
+        const t = item.raw;
+        const mode = prev[name] ?? 'Allow';
+        prev[name] = mode;
         decls.push({
-          name: t.name,
-          description: typeof t.description === 'string' && t.description ? t.description : t.name,
+          name,
+          ...(name !== item.rawName ? { remoteName: item.rawName } : {}),
+          description: typeof t.description === 'string' && t.description ? t.description : item.rawName,
           parameters: t.inputSchema,
-          endpoint: ep,
+          endpoint: item.ep,
           mode,
           ...(typeof t.annotations?.readOnlyHint === 'boolean' ? { readOnly: t.annotations.readOnlyHint } : {}),
         });
       }
     }
     if (!decls.length) throw new Error(offline.length ? `Server non raggiungibili: ${offline.map(shortHost).join(', ')}` : 'Nessuno strumento MCP trovato.');
+    if (renamed.size) {
+      const summary = [...renamed.entries()].map(([k, vs]) => `${k} -> ${vs.join(', ')}`).join('; ');
+      log('DISC', `collisioni nomi risolte: ${summary}`, true);
+    }
     log('DISC', `totale ${decls.length} tools (${offline.length} offline) in ${Math.round(performance.now() - t0)}ms`);
     return { decls, offline, toolModes: prev };
   }
@@ -2168,14 +2225,15 @@
       }, 1_000);
       const args = mcpArgs(tool, JSON.parse(card.querySelector('ms-code-block pre code')?.textContent.trim() || '{}'));
       const ep = tool.endpoint || batch.owner.state.endpoints[0];
+      const remoteName = tool.remoteName || tool.name;
       const readOnly = isReadOnlyTool(tool, args);
-      const toMs = SLOW_TOOL.test(tool.name) ? 240_000 : 60_000;
+      const toMs = SLOW_TOOL.test(remoteName) ? 240_000 : 60_000;
       const runOnce = () => runMcpSession(configFor(ep), rpc => {
         const r = whyNot();
         if (r || studioGenerating()) { log('CALL', `${tool.name} skipped before rpc (${r || 'generating'})`); return; }
-        return rpc('tools/call', { name: tool.name, arguments: args });
+        return rpc('tools/call', { name: remoteName, arguments: args });
       }, toMs, readOnly);
-      log('CALL', `${tool.name} (${readOnly ? 'parallel' : 'serial'}) -> ${shortHost(ep)} (to=${Math.round(toMs / 1000)}s)`);
+      log('CALL', `${tool.name}${remoteName !== tool.name ? ` (${remoteName})` : ''} (${readOnly ? 'parallel' : 'serial'}) -> ${shortHost(ep)} (to=${Math.round(toMs / 1000)}s)`);
       let result;
       try {
         result = await runOnce();
